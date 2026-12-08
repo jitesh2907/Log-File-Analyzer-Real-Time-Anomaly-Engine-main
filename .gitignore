@@ -1,0 +1,27 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+*.exe
+*.out
+*.app
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+*.pdb
+
+# Generated databases, logs, and temp artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+.vs/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
