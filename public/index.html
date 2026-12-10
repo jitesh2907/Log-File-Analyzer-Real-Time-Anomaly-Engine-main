@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Log File Analyzer &amp; Real-Time Anomaly Engine</title>
+<style>
+  :root {
+    --bg: #090d16;
+    --panel: #111827;
+    --card: #161f33;
+    --border: #26324d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --amber: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; line-height: 1.45; }
+  .container { max-width: 1280px; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 22px; color: var(--accent); }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .metric-label { font-size: 12px; color: var(--muted); }
+  .metric { font-size: 22px; font-weight: 700; color: var(--green); margin-top: 4px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
+  .panel h2 { margin: 0 0 12px 0; font-size: 16px; color: var(--accent); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type="text"], textarea {
+    background: var(--bg); color: var(--text); border: 1px solid #303d5c;
+    border-radius: 6px; padding: 9px 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px;
+  }
+  input[type="text"] { flex: 1; min-width: 260px; }
+  textarea { width: 100%; min-height: 110px; resize: vertical; }
+  button {
+    background: #238636; color: #fff; border: none; border-radius: 6px;
+    padding: 9px 14px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  button:hover { background: #2ea043; }
+  button.secondary { background: #1f293d; border: 1px solid var(--border); color: var(--text); }
+  button.secondary:hover { background: #2a3752; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    background: #1a243b; border: 1px solid var(--border); color: var(--accent);
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  }
+  .chip:hover { background: #243252; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .err { background: #5a1820; color: #ff7b72; }
+  .warn { background: #4d350d; color: #e3b341; }
+  .ok { background: #163d1f; color: #56d364; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #1f2940; }
+  th { color: var(--muted); font-weight: 600; }
+  pre, code { background: var(--bg); padding: 8px 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  pre { margin: 6px 0 0 0; }
+  .step { border-left: 3px solid #303d5c; padding: 8px 12px; margin: 8px 0; background: var(--card); border-radius: 0 6px 6px 0; }
+  .step.bottleneck { border-left-color: var(--red); background: #2a1218; }
+  a.trace-link { color: var(--accent); cursor: pointer; text-decoration: underline; }
+  .cols-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>Log File Analyzer &amp; Real-Time Anomaly Engine</h1>
+      <div class="subtitle">Drain Clustering · In-Flight PII Redaction · EWMA/Z-Score &amp; Dead-Man Alerts · HDR Histograms · Root-Cause Attribution · Sigma-Lite IDS · SPL Pipe Queries</div>
+    </div>
+    <div class="row">
+      <button class="secondary" onclick="resetDemo()">Reset Sample Outage</button>
+    </div>
+  </header>
+
+  <div id="metrics" class="grid"></div>
+
+  <div class="panel">
+    <h2>1. Pipe-Based Query Language (SPL / LogQL-Lite) &amp; Inverted Index</h2>
+    <div class="row">
+      <input id="qInput" type="text" value='service:checkout level:ERROR | extract "err_code=(?P<code>\w+)" | top 5 code' />
+      <button onclick="runQuery()">Run Query</button>
+    </div>
+    <div class="chips">
+      <span class="chip" onclick="setQuery('service:checkout level:ERROR | extract &quot;err_code=(?P<code>\\w+)&quot; | top 5 code')">Top Error Codes</span>
+      <span class="chip" onclick="setQuery('endpoint:/api/v1/checkout | p99(latency_ms) by region')">p99 Latency by Region</span>
+      <span class="chip" onclick="setQuery('(level:ERROR OR level:FATAL) AND service:checkout | where latency_ms > 400 | count by host')">Slow Errors by Host</span>
+      <span class="chip" onclick="setQuery('level:ERROR AND service:checkout AND region:ap-south')">ap-south Checkout Errors</span>
+    </div>
+    <div id="qMeta" style="margin-top:10px;font-size:13px;color:var(--muted);"></div>
+    <div id="qResults"></div>
+  </div>
+
+  <div class="cols-2">
+    <div class="panel">
+      <h2>2. Root-Cause Attribution &amp; Sigma-Lite Security</h2>
+      <div id="rca"></div>
+      <div id="security" style="margin-top:10px;"></div>
+    </div>
+    <div class="panel">
+      <h2>3. HDR Latency Histograms (p50 / p95 / p99 / p99.9)</h2>
+      <div id="latency"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>4. Distributed Trace Reconstruction (Click any trace_id)</h2>
+    <div class="row">
+      <input id="traceInput" type="text" value="tr-outage-42" placeholder="Enter trace_id (e.g. tr-outage-42)" />
+      <button onclick="loadTrace(document.getElementById('traceInput').value)">Reconstruct Timeline</button>
+    </div>
+    <div id="traceQuickLinks" style="margin-top:8px;font-size:13px;color:var(--muted);"></div>
+    <div id="traceView" style="margin-top:10px;"></div>
+  </div>
+
+  <div class="panel">
+    <h2>5. Tail-Based Incident Blackbox Snapshots (Pre-Crash Redacted Context)</h2>
+    <div id="incidents"></div>
+  </div>
+
+  <div class="panel">
+    <h2>6. Drain Canonical Templates &amp; Brand-New Error Signatures</h2>
+    <div id="templates"></div>
+  </div>
+
+  <div class="panel">
+    <h2>7. Analyze Custom Logs In-Browser (Live Serverless Ingestion)</h2>
+    <textarea id="customLogs" placeholder="Paste raw logs here (supports ISO timestamps, service=, route=, status=, region=, version=, host=, latency_ms=, trace_id=, PII/secrets)..."></textarea>
+    <div class="row" style="margin-top:8px;">
+      <button onclick="analyzeCustom()">Analyze Custom Logs</button>
+    </div>
+  </div>
+</div>
+
+<script>
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function setQuery(q) {
+  document.getElementById('qInput').value = q;
+  runQuery();
+}
+
+function renderSummary(d) {
+  document.getElementById('metrics').innerHTML = `
+    <div class="card"><div class="metric-label">Ingested Lines</div><div class="metric">${d.total_lines.toLocaleString()} (${d.error_lines} err)</div></div>
+    <div class="card"><div class="metric-label">Drain Templates</div><div class="metric">${d.cluster_count} (${d.new_error_signatures.length} new err)</div></div>
+    <div class="card"><div class="metric-label">PII Redacted Lines</div><div class="metric">${d.redaction.lines_modified}</div></div>
+    <div class="card"><div class="metric-label">Anomaly &amp; IDS Alerts</div><div class="metric">${d.anomaly_alerts.length + d.security_alerts.length}</div></div>
+    <div class="card"><div class="metric-label">Serverless Parse Time</div><div class="metric">${d.elapsed_ms} ms</div></div>
+  `;
+
+  document.getElementById('rca').innerHTML = (d.root_cause_reports || []).slice(0, 4).map(r =>
+    `<div class="card" style="margin-bottom:8px;"><span class="badge warn">ROOT CAUSE</span> <strong>${escapeHtml(r.service)}</strong>: ${escapeHtml(r.human_summary)}</div>`
+  ).join('') || '<div style="color:var(--muted);font-size:13px;">No root-cause attributions triggered.</div>';
+
+  document.getElementById('security').innerHTML = (d.security_alerts || []).map(s =>
+    `<div class="card" style="margin-bottom:8px;"><span class="badge err">${escapeHtml(s.rule)}</span> <strong>${escapeHtml(s.entity)}</strong>: ${escapeHtml(s.summary)}</div>`
+  ).join('');
+
+  let lHtml = '<table><tr><th>Endpoint</th><th>n</th><th>p50</th><th>p95</th><th>p99</th><th>p99.9</th><th>Max</th></tr>';
+  for (const h of (d.latency_summaries || [])) {
+    lHtml += `<tr><td><code>${escapeHtml(h.service)} ${escapeHtml(h.route)}</code></td><td>${h.count}</td><td>${h.p50_ms}ms</td><td>${h.p95_ms}ms</td><td><strong>${h.p99_ms}ms</strong></td><td>${h.p999_ms}ms</td><td>${h.max_ms}ms</td></tr>`;
+  }
+  lHtml += '</table>';
+  document.getElementById('latency').innerHTML = (d.latency_summaries && d.latency_summaries.length) ? lHtml : '<em>No latency samples.</em>';
+
+  document.getElementById('traceQuickLinks').innerHTML = d.error_trace_ids.length
+    ? 'Anomalous traces: ' + d.error_trace_ids.slice(0, 8).map(t => `<a class="trace-link" onclick="loadTrace('${escapeHtml(t)}')">${escapeHtml(t)}</a>`).join(' · ')
+    : '';
+
+  document.getElementById('incidents').innerHTML = (d.incident_snapshots || []).map(s => {
+    const tr = s.trace_id ? `<a class="trace-link" onclick="loadTrace('${escapeHtml(s.trace_id)}')">${escapeHtml(s.trace_id)}</a>` : 'n/a';
+    return `<div class="card" style="margin-bottom:10px;">
+      <span class="badge err">${escapeHtml(s.trigger_type)}</span>
+      <strong>${escapeHtml(s.service)} ${escapeHtml(s.route)}</strong> · trace_id: ${tr} · context: ${s.context_lines.length} lines
+      <div style="color:var(--muted);font-size:12px;margin:4px 0;">${escapeHtml(s.summary)}</div>
+      <pre>${escapeHtml(s.context_lines.slice(-5).map(x => x.redacted_line).join('\n'))}</pre>
+    </div>`;
+  }).join('') || '<em>No incident snapshots triggered.</em>';
+
+  let tHtml = '<table><tr><th>ID</th><th>Count</th><th>Type</th><th>Canonical Template</th></tr>';
+  for (const c of d.top_clusters) {
+    tHtml += `<tr><td>#${c.id}</td><td>${c.count}</td><td>${c.is_error ? '<span class="badge err">ERR</span>' : '<span class="badge ok">INFO</span>'}</td><td><code>${escapeHtml(c.template)}</code></td></tr>`;
+  }
+  tHtml += '</table>';
+  document.getElementById('templates').innerHTML = tHtml;
+}
+
+async function loadSummary() {
+  const res = await fetch('/api/summary');
+  const d = await res.json();
+  renderSummary(d);
+  runQuery();
+  loadTrace('tr-outage-42');
+}
+
+async function runQuery() {
+  const q = document.getElementById('qInput').value;
+  if (q.includes('|')) {
+    const res = await fetch('/api/pipe?q=' + encodeURIComponent(q));
+    const d = await res.json();
+    if (!d.success) {
+      document.getElementById('qMeta').innerText = 'Query error: ' + d.error;
+      document.getElementById('qResults').innerHTML = '';
+      return;
+    }
+    document.getElementById('qMeta').innerText = `Bitmap matched ${d.bitmap_matches} docs, scanned ${d.rows_scanned} rows in ${d.elapsed_micros} µs`;
+    if (d.is_aggregation) {
+      let tbl = `<table><tr><th>Group</th><th>${escapeHtml(d.metric_label)}</th><th>Count</th></tr>`;
+      for (const r of d.rows) tbl += `<tr><td><code>${escapeHtml(r.group)}</code></td><td><strong>${r.value}</strong></td><td>${r.count}</td></tr>`;
+      tbl += '</table>';
+      document.getElementById('qResults').innerHTML = tbl;
+    } else {
+      document.getElementById('qResults').innerHTML = d.lines.map(l => `<div style="margin:4px 0;font-family:monospace;font-size:12px;">#${l.doc_id} ${escapeHtml(l.line)}</div>`).join('');
+    }
+    return;
+  }
+  const res = await fetch('/api/query?q=' + encodeURIComponent(q));
+  const d = await res.json();
+  document.getElementById('qMeta').innerText = `Matched ${d.total_matches} docs in ${d.elapsed_micros} µs (showing ${d.lines.length})`;
+  document.getElementById('qResults').innerHTML = d.lines.map(l => `<div style="margin:4px 0;font-family:monospace;font-size:12px;">#${l.doc_id} ${escapeHtml(l.line)}</div>`).join('');
+}
+
+async function loadTrace(tid) {
+  if (!tid) return;
+  document.getElementById('traceInput').value = tid;
+  const res = await fetch('/api/trace?id=' + encodeURIComponent(tid));
+  const d = await res.json();
+  if (!d.found) {
+    document.getElementById('traceView').innerHTML = '<em>Trace not found in current dataset.</em>';
+    return;
+  }
+  let html = `<div><strong>Trace:</strong> <code>${escapeHtml(d.trace_id)}</code> · <strong>Span:</strong> ${d.total_span_ms.toFixed(1)} ms · <strong>Bottleneck:</strong> <span class="badge err">${escapeHtml(d.bottleneck_service)}</span> (${escapeHtml(d.bottleneck_reason)})</div>`;
+  d.steps.forEach((s, idx) => {
+    const cls = idx === d.bottleneck_step_index ? 'step bottleneck' : 'step';
+    html += `<div class="${cls}"><strong>[${idx+1}] ${escapeHtml(s.service)} ${escapeHtml(s.route)}</strong> (status=${s.http_status}, latency=${s.latency_ms}ms)<code>${escapeHtml(s.redacted_line)}</code></div>`;
+  });
+  document.getElementById('traceView').innerHTML = html;
+}
+
+async function analyzeCustom() {
+  const logs = document.getElementById('customLogs').value;
+  const res = await fetch('/api/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ logs })
+  });
+  const d = await res.json();
+  renderSummary(d);
+  runQuery();
+}
+
+async function resetDemo() {
+  const res = await fetch('/api/reset');
+  const d = await res.json();
+  renderSummary(d);
+  runQuery();
+  loadTrace('tr-outage-42');
+}
+
+loadSummary();
+</script>
+</body>
+</html>
