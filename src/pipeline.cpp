@@ -836,7 +836,7 @@ void generate_synthetic_log_file(const std::string& output_path,
                             line_buf, sizeof(line_buf),
                             "2026-12-08T%02d:%02d:%02d.%03dZ FATAL service=checkout route=/api/v1/checkout status=503 "
                             "region=%s version=v2.4.1 host=node-04 trace_id=tr-%08x latency_ms=%u "
-                            "Deadlock detected in payment ledger shard %u on %s key=sk-live-9988776655aabbcc\n",
+                            "err_code=LEDGER_DEADLOCK Deadlock detected in payment ledger shard %u on %s key=sk-live-9988776655aabbcc\n",
                             hh, mm, sec, static_cast<int>((idx * 17) % 900),
                             region, trace_num, lat + 950,
                             static_cast<unsigned>(user_id % 16), pod);
@@ -845,7 +845,7 @@ void generate_synthetic_log_file(const std::string& output_path,
                             line_buf, sizeof(line_buf),
                             "2026-12-08T%02d:%02d:%02d.%03dZ ERROR service=checkout route=/api/v1/checkout status=503 "
                             "region=%s version=v2.4.1 host=node-04 trace_id=tr-%08x latency_ms=%u "
-                            "User %u failed checkout on %s after %ums\n",
+                            "err_code=DB_TIMEOUT User %u failed checkout on %s after %ums\n",
                             hh, mm, sec, static_cast<int>((idx * 17) % 900),
                             region, trace_num, lat + 450,
                             user_id, pod, lat + 450);

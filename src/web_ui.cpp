@@ -1,6 +1,7 @@
 #include "log_engine/web_ui.hpp"
 
 #include "log_engine/mapped_file.hpp"
+#include "log_engine/pipe_query.hpp"
 #include "log_engine/simd_scanner.hpp"
 
 #include <algorithm>
@@ -128,8 +129,8 @@ const char* kHtmlDashboard = R"HTML(<!DOCTYPE html>
   <div id="metrics" class="grid"></div>
 
   <div class="panel">
-    <h2>Roaring Bitmap Inverted Index Query</h2>
-    <input id="qInput" value="level:ERROR AND service:checkout" placeholder="e.g. level:ERROR AND service:checkout AND region:ap-south" />
+    <h2>Roaring Bitmap &amp; Pipe-Based Query Engine (SPL / LogQL-Lite)</h2>
+    <input id="qInput" value='service:checkout level:ERROR | extract "err_code=(?P<code>\w+)" | top 5 code' placeholder="e.g. endpoint:/api/v1/checkout | p99(latency_ms) by region" />
     <button onclick="runQuery()">Run Query</button>
     <div id="qMeta" style="margin-top:8px;font-size:13px;color:#8b949e;"></div>
     <div id="qResults"></div>
@@ -210,6 +211,25 @@ async function loadSummary() {
 
 async function runQuery() {
   const q = document.getElementById('qInput').value;
+  if (q.includes('|')) {
+    const res = await fetch('/api/pipe?q=' + encodeURIComponent(q));
+    const d = await res.json();
+    if (!d.success) {
+      document.getElementById('qMeta').innerText = 'Query error: ' + d.error;
+      document.getElementById('qResults').innerHTML = '';
+      return;
+    }
+    document.getElementById('qMeta').innerText = `Bitmap matched ${d.bitmap_matches} docs, scanned ${d.rows_scanned} rows in ${d.elapsed_micros.toFixed(1)} µs`;
+    if (d.is_aggregation) {
+      let tbl = `<table><tr><th>Group</th><th>${d.metric_label}</th><th>Count</th></tr>`;
+      for (const r of d.rows) tbl += `<tr><td><code>${r.group}</code></td><td>${r.value.toFixed(2)}</td><td>${r.count}</td></tr>`;
+      tbl += '</table>';
+      document.getElementById('qResults').innerHTML = tbl;
+    } else {
+      document.getElementById('qResults').innerHTML = d.lines.map(l => `<div style="margin:4px 0;font-family:monospace;font-size:12px;">#${l.doc_id} ${l.line}</div>`).join('');
+    }
+    return;
+  }
   const res = await fetch('/api/query?q=' + encodeURIComponent(q));
   const d = await res.json();
   document.getElementById('qMeta').innerText = `Matched ${d.total_matches} docs in ${d.elapsed_micros.toFixed(1)} µs (showing ${d.lines.length})`;
@@ -426,6 +446,42 @@ std::string WebUiServer::handle_http_request(const std::string& raw_request) con
             os << "{\"doc_id\":" << id << ",\"line\":";
             auto it = lines_map.find(id);
             json_escape(os, it != lines_map.end() ? std::string_view(it->second) : std::string_view(""));
+            os << "}";
+        }
+        os << "]}";
+        return http_response(200, "application/json", os.str());
+    }
+
+    if (path == "/api/pipe") {
+        const std::string q = get_query_param(query, "q");
+        std::ostringstream os;
+        if (!result_.inverted_index) {
+            os << "{\"success\":false,\"error\":\"Inverted index disabled\"}";
+            return http_response(200, "application/json", os.str());
+        }
+        const auto pr = PipeQueryEngine::execute(q, *result_.inverted_index, log_file_path_, 50);
+        os << "{\"success\":" << (pr.success ? "true" : "false")
+           << ",\"error\":";
+        json_escape(os, pr.error_message);
+        os << ",\"bitmap_matches\":" << pr.bitmap_matches
+           << ",\"rows_scanned\":" << pr.rows_scanned
+           << ",\"elapsed_micros\":" << pr.elapsed_micros
+           << ",\"is_aggregation\":" << (pr.is_aggregation ? "true" : "false")
+           << ",\"metric_label\":";
+        json_escape(os, pr.metric_label);
+        os << ",\"rows\":[";
+        for (std::size_t i = 0; i < pr.rows.size(); ++i) {
+            if (i > 0) os << ',';
+            os << "{\"group\":";
+            json_escape(os, pr.rows[i].group_key);
+            os << ",\"value\":" << pr.rows[i].value
+               << ",\"count\":" << pr.rows[i].count << "}";
+        }
+        os << "],\"lines\":[";
+        for (std::size_t i = 0; i < pr.sample_lines.size(); ++i) {
+            if (i > 0) os << ',';
+            os << "{\"doc_id\":" << pr.sample_lines[i].first << ",\"line\":";
+            json_escape(os, pr.sample_lines[i].second);
             os << "}";
         }
         os << "]}";

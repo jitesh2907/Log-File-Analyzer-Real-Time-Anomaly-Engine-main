@@ -57,6 +57,7 @@ public:
     [[nodiscard]] std::size_t estimated_memory_bytes() const noexcept { return approx_bytes_; }
     [[nodiscard]] std::size_t exact_bitmap_memory_bytes() const noexcept;
     [[nodiscard]] bool budget_evictions_triggered() const noexcept { return budget_saturated_; }
+    [[nodiscard]] const RoaringBitmap* lookup_term(std::string_view term) const;
 
     void merge_from(const InvertedIndex& other);
 

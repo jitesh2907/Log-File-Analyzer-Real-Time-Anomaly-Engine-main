@@ -1,5 +1,6 @@
 #include "log_engine/anomaly_detector.hpp"
 #include "log_engine/blackbox_buffer.hpp"
+#include "log_engine/chaos_replay.hpp"
 #include "log_engine/drain.hpp"
 #include "log_engine/hdr_histogram.hpp"
 #include "log_engine/incident_store.hpp"
@@ -8,6 +9,7 @@
 #include "log_engine/log_record.hpp"
 #include "log_engine/mapped_file.hpp"
 #include "log_engine/pii_redactor.hpp"
+#include "log_engine/pipe_query.hpp"
 #include "log_engine/pipeline.hpp"
 #include "log_engine/ring_buffer.hpp"
 #include "log_engine/roaring_bitmap.hpp"
@@ -368,6 +370,17 @@ void test_roaring_bitmaps_and_inverted_index() {
     REQUIRE(c.contains(100));
     REQUIRE(!c.contains(101));
 
+    // Regression: uniting RunContainer with interleaved earlier IDs must preserve all elements
+    RoaringBitmap r_hi, r_lo;
+    for (std::uint32_t i = 500; i < 600; ++i) r_hi.add(i);
+    r_hi.run_optimize();
+    for (std::uint32_t i = 100; i < 200; ++i) r_lo.add(i);
+    r_lo.run_optimize();
+    RoaringBitmap r_merged = r_hi | r_lo;
+    REQUIRE(r_merged.cardinality() == 200);
+    REQUIRE(r_merged.contains(150));
+    REQUIRE(r_merged.contains(550));
+
     // 2. Memory-Budgeted Inverted Index multi-keyword query
     InvertedIndexConfig cfg;
     cfg.max_memory_bytes = 2 * 1024 * 1024;
@@ -716,6 +729,83 @@ void test_live_tail_rotation_and_backpressure() {
     std::cout << "[PASS] test_live_tail_rotation_and_backpressure\n";
 }
 
+void test_pipe_query_language() {
+    const std::vector<std::string> docs = {
+        "2026-12-08T08:00:01Z ERROR service=payment route=/checkout status=503 region=ap-south latency_ms=420 err_code=DB_TIMEOUT failed",
+        "2026-12-08T08:00:02Z ERROR service=payment route=/checkout status=503 region=ap-south latency_ms=510 err_code=DB_TIMEOUT failed",
+        "2026-12-08T08:00:03Z ERROR service=payment route=/checkout status=500 region=us-east-1 latency_ms=250 err_code=CARD_DECLINED failed",
+        "2026-12-08T08:00:04Z INFO service=payment route=/checkout status=200 region=ap-south latency_ms=18 ok",
+        "2026-12-08T08:00:05Z INFO service=payment route=/checkout status=200 region=us-east-1 latency_ms=22 ok",
+        "2026-12-08T08:00:06Z ERROR service=payment route=/checkout status=503 region=eu-west-1 latency_ms=890 err_code=GATEWAY_502 failed"
+    };
+
+    InvertedIndex idx;
+    for (std::uint32_t i = 0; i < docs.size(); ++i) {
+        idx.add_document(i, parse_log_record(docs[i]), docs[i]);
+    }
+    idx.optimize();
+
+    auto mem_scanner = [&](const RoaringBitmap& bm,
+                           const std::function<void(std::uint32_t, std::string_view)>& on_doc) {
+        bm.for_each([&](std::uint32_t id) {
+            on_doc(id, docs[id]);
+        });
+    };
+
+    // Query 1: service:payment level:ERROR | extract "err_code=(?P<code>\w+)" | top 5 code
+    const auto r1 = PipeQueryEngine::execute_with_scanner(
+        "service:payment level:ERROR | extract \"err_code=(?P<code>\\w+)\" | top 5 code",
+        idx, mem_scanner);
+    REQUIRE(r1.success);
+    REQUIRE(r1.is_aggregation);
+    REQUIRE(r1.bitmap_matches == 4);
+    REQUIRE(r1.rows.size() == 3);
+    REQUIRE(r1.rows[0].group_key == "DB_TIMEOUT");
+    REQUIRE(r1.rows[0].count == 2);
+
+    // Query 2: endpoint:/checkout | p99(latency_ms) by region
+    const auto r2 = PipeQueryEngine::execute_with_scanner(
+        "endpoint:/checkout | p99(latency_ms) by region",
+        idx, mem_scanner);
+    REQUIRE(r2.success);
+    REQUIRE(r2.is_aggregation);
+    REQUIRE(r2.rows.size() == 3);
+    REQUIRE(r2.rows[0].group_key == "eu-west-1");
+    REQUIRE(r2.rows[0].value >= 880.0);
+
+    // Query 3: (level:ERROR OR level:INFO) AND service:payment | where latency_ms > 400 | count by region
+    const auto r3 = PipeQueryEngine::execute_with_scanner(
+        "(level:ERROR OR level:INFO) AND service:payment | where latency_ms > 400 | count by region",
+        idx, mem_scanner);
+    REQUIRE(r3.success);
+    REQUIRE(r3.rows.size() == 2);
+    REQUIRE(r3.rows[0].group_key == "ap-south");
+    REQUIRE(r3.rows[0].count == 2);
+
+    std::cout << "[PASS] test_pipe_query_language\n";
+}
+
+void test_chaos_replay_benchmark_suite() {
+    ChaosReplayConfig cfg;
+    cfg.scenario = ChaosScenario::All;
+    cfg.warmup_windows = 8;
+    cfg.lines_per_window = 1500;
+    cfg.pace_real_time = false;
+
+    const ChaosSuiteReport rep = ChaosReplayEngine::run(cfg);
+    REQUIRE(rep.warmup_false_positives == 0);
+    REQUIRE(rep.total_lines_replayed > 15000);
+    REQUIRE(rep.achieved_lines_per_sec > 50000.0);
+    REQUIRE(rep.detections.size() == 4);
+    for (const auto& d : rep.detections) {
+        REQUIRE(d.detected);
+    }
+
+    std::cout << "[PASS] test_chaos_replay_benchmark_suite (rate="
+              << static_cast<long long>(rep.achieved_lines_per_sec)
+              << " lines/sec, warmup_fp=0, 4/4 chaos scenarios caught)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +823,8 @@ int main() {
     test_sigma_lite_ids_rules();
     test_tiered_zstd_columnar_storage();
     test_live_tail_rotation_and_backpressure();
+    test_pipe_query_language();
+    test_chaos_replay_benchmark_suite();
     std::cout << "\nAll LogEngine tests PASSED.\n";
     return 0;
 }

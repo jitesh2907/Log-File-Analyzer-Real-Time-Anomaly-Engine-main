@@ -1,3 +1,5 @@
+#include "log_engine/chaos_replay.hpp"
+#include "log_engine/pipe_query.hpp"
 #include "log_engine/pipeline.hpp"
 #include "log_engine/simd_scanner.hpp"
 #include "log_engine/web_ui.hpp"
@@ -20,6 +22,7 @@ void print_usage(const char* prog) {
         << "  " << prog << " tail <logfile> [options]\n"
         << "  " << prog << " serve <logfile> [--port <8080>] [options]\n"
         << "  " << prog << " bench <logfile> [options]\n"
+        << "  " << prog << " chaos [--scenario <all|memory_leak|db_timeout|brute_force|silent_drop>] [--rate <lps>] [--pace]\n"
         << "  " << prog << " generate <output_logfile> [--size-mb <N>] [--seed <S>]\n\n"
         << "Options:\n"
         << "  --mode <spsc|mpmc|single>   Ingestion ring-buffer mode (default: spsc)\n"
@@ -33,6 +36,7 @@ void print_usage(const char* prog) {
         << "  --webhook <url>             Slack/Discord webhook URL for incident alerts\n"
         << "  --webhook-live              Actually HTTP POST webhooks via curl\n"
         << "  --query <expr>              Run Roaring Bitmap query (e.g. \"level:ERROR AND service:checkout\")\n"
+        << "  --pipe <spl_expr>           Run pipe query (e.g. \"endpoint:/api/v1/checkout | p99(latency_ms) by region\")\n"
         << "  --trace <trace_id>          Reconstruct cross-service timeline for trace_id\n"
         << "  --index-budget-mb <MB>      Memory budget cap for Roaring inverted index (default: 64)\n"
         << "  --no-redact                 Disable in-flight PII & secret redaction\n"
@@ -63,7 +67,9 @@ void print_json_escaped(std::ostream& os, std::string_view s) {
 
 void print_report_text(const log_engine::PipelineResult& res,
                        log_engine::PipelineMode mode,
+                       const std::string& log_path,
                        const std::string& query_expr,
+                       const std::string& pipe_expr,
                        const std::string& trace_id) {
     const char* mode_str = (mode == log_engine::PipelineMode::Spsc)   ? "SPSC RingBuffer"
                          : (mode == log_engine::PipelineMode::Mpmc)   ? "MPMC RingBuffer"
@@ -181,6 +187,29 @@ void print_report_text(const log_engine::PipelineResult& res,
         std::cout << ")\n";
     }
 
+    if (!pipe_expr.empty() && res.inverted_index) {
+        const auto pr = log_engine::PipeQueryEngine::execute(pipe_expr, *res.inverted_index, log_path, 15);
+        std::cout << "\n--- Pipe Query: `" << pipe_expr << "` ---\n";
+        if (!pr.success) {
+            std::cout << "  Error: " << pr.error_message << "\n";
+        } else {
+            std::cout << "  BitmapMatches=" << pr.bitmap_matches
+                      << " | Scanned=" << pr.rows_scanned
+                      << " | Elapsed=" << pr.elapsed_micros << " us\n";
+            if (pr.is_aggregation) {
+                for (const auto& row : pr.rows) {
+                    std::cout << "  " << std::setw(24) << std::left << row.group_key
+                              << " | " << pr.metric_label << "=" << row.value
+                              << " (n=" << row.count << ")\n";
+                }
+            } else {
+                for (const auto& sl : pr.sample_lines) {
+                    std::cout << "  #" << sl.first << " " << sl.second << "\n";
+                }
+            }
+        }
+    }
+
     if (!trace_id.empty() && res.trace_index) {
         auto tl = res.trace_index->reconstruct(trace_id);
         std::cout << "\n--- Distributed Trace Reconstruction: `" << trace_id << "` ---\n";
@@ -261,12 +290,60 @@ void print_report_json(const log_engine::PipelineResult& res) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc < 2) {
         print_usage(argv[0]);
         return 1;
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "chaos") {
+        log_engine::ChaosReplayConfig ccfg;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--pace") {
+                ccfg.pace_real_time = true;
+            } else if (arg == "--rate" && i + 1 < argc) {
+                ccfg.target_rate_lines_per_sec = std::stoull(argv[++i]);
+            } else if (arg == "--lines-per-window" && i + 1 < argc) {
+                ccfg.lines_per_window = static_cast<std::size_t>(std::stoull(argv[++i]));
+            } else if (arg == "--scenario" && i + 1 < argc) {
+                const std::string s = argv[++i];
+                if (s == "all") ccfg.scenario = log_engine::ChaosScenario::All;
+                else if (s == "memory_leak") ccfg.scenario = log_engine::ChaosScenario::MemoryLeakSlowdown;
+                else if (s == "db_timeout") ccfg.scenario = log_engine::ChaosScenario::CascadingDbTimeout;
+                else if (s == "brute_force") ccfg.scenario = log_engine::ChaosScenario::BruteForceIpBurst;
+                else if (s == "silent_drop") ccfg.scenario = log_engine::ChaosScenario::SilentTrafficDrop;
+                else {
+                    std::cerr << "Unknown chaos scenario: " << s << "\n";
+                    return 1;
+                }
+            } else {
+                std::cerr << "Unknown chaos option: " << arg << "\n";
+                return 1;
+            }
+        }
+
+        const auto rep = log_engine::ChaosReplayEngine::run(ccfg);
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << "=== Deterministic Chaos & Log-Replay Suite ===\n";
+        std::cout << "Lines Replayed         : " << rep.total_lines_replayed << "\n";
+        std::cout << "Elapsed Time           : " << rep.elapsed_seconds << " s\n";
+        std::cout << "Achieved Replay Rate   : " << rep.achieved_lines_per_sec << " lines/sec\n";
+        std::cout << "Warmup False Positives : " << rep.warmup_false_positives << "\n\n";
+        for (const auto& d : rep.detections) {
+            std::cout << "  [" << (d.detected ? "DETECTED" : "MISSED  ") << "] "
+                      << std::setw(22) << std::left << d.scenario_name
+                      << " | latency=" << d.detection_latency_ms << " ms"
+                      << " | " << d.details << "\n";
+        }
+        return 0;
+    }
+
+    if (argc < 3) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
     const std::string path = argv[2];
 
     log_engine::PipelineConfig cfg;
@@ -274,6 +351,7 @@ int main(int argc, char** argv) {
     std::size_t gen_mb = 64;
     std::uint64_t gen_seed = 42;
     std::string query_expr;
+    std::string pipe_expr;
     std::string trace_id;
     std::uint16_t port = 8080;
 
@@ -316,6 +394,8 @@ int main(int argc, char** argv) {
             cfg.webhook_url = argv[++i];
         } else if (arg == "--query" && i + 1 < argc) {
             query_expr = argv[++i];
+        } else if (arg == "--pipe" && i + 1 < argc) {
+            pipe_expr = argv[++i];
         } else if (arg == "--trace" && i + 1 < argc) {
             trace_id = argv[++i];
         } else if (arg == "--index-budget-mb" && i + 1 < argc) {
@@ -339,7 +419,7 @@ int main(int argc, char** argv) {
             if (json_out) {
                 print_report_json(res);
             } else {
-                print_report_text(res, cfg.mode, query_expr, trace_id);
+                print_report_text(res, cfg.mode, path, query_expr, pipe_expr, trace_id);
             }
             return 0;
         }
@@ -347,12 +427,12 @@ int main(int argc, char** argv) {
             std::atomic<bool> stop{false};
             log_engine::BackpressureConfig bp;
             const auto res = log_engine::run_live_tail(path, cfg, bp, stop, 40);
-            print_report_text(res, log_engine::PipelineMode::SingleThread, query_expr, trace_id);
+            print_report_text(res, log_engine::PipelineMode::SingleThread, path, query_expr, pipe_expr, trace_id);
             return 0;
         }
         if (cmd == "serve") {
             const auto res = log_engine::run_pipeline(path, cfg);
-            print_report_text(res, cfg.mode, query_expr, trace_id);
+            print_report_text(res, cfg.mode, path, query_expr, pipe_expr, trace_id);
             log_engine::WebUiServer server(res, path);
             server.serve(port);
             return 0;

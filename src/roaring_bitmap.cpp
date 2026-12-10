@@ -100,8 +100,8 @@ void RoaringBitmap::container_add(Container& c, std::uint16_t low) {
         if (!r->runs.empty()) {
             Run& back = r->runs.back();
             const std::uint32_t back_end = static_cast<std::uint32_t>(back.start) + back.len_minus_1;
-            if (static_cast<std::uint32_t>(low) <= back_end) {
-                return;  // already present
+            if (low >= back.start && static_cast<std::uint32_t>(low) <= back_end) {
+                return;  // already present in last run
             }
             if (static_cast<std::uint32_t>(low) == back_end + 1) {
                 ++back.len_minus_1;

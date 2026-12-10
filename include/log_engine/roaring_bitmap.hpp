@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <variant>
@@ -54,6 +55,37 @@ public:
      * @brief Extract up to `limit` document IDs in ascending order (0 = unlimited).
      */
     [[nodiscard]] std::vector<std::uint32_t> to_vector(std::size_t limit = 0) const;
+
+    /**
+     * @brief Stream all document IDs in ascending order without allocating a vector.
+     */
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (const auto& ch : chunks_) {
+            if (const auto* a = std::get_if<ArrayContainer>(&ch.container)) {
+                for (std::uint16_t v : a->values) {
+                    fn((static_cast<std::uint32_t>(ch.high) << 16) | v);
+                }
+            } else if (const auto* b = std::get_if<BitsetContainer>(&ch.container)) {
+                for (std::size_t w = 0; w < kBitsetWords; ++w) {
+                    std::uint64_t word = b->words[w];
+                    while (word) {
+                        const int tz = std::countr_zero(word);
+                        fn((static_cast<std::uint32_t>(ch.high) << 16) |
+                           static_cast<std::uint16_t>(w * 64 + tz));
+                        word &= (word - 1);
+                    }
+                }
+            } else if (const auto* r = std::get_if<RunContainer>(&ch.container)) {
+                for (const auto& run : r->runs) {
+                    for (std::uint32_t d = 0; d <= run.len_minus_1; ++d) {
+                        fn((static_cast<std::uint32_t>(ch.high) << 16) |
+                           static_cast<std::uint16_t>(run.start + d));
+                    }
+                }
+            }
+        }
+    }
 
     [[nodiscard]] std::size_t chunk_count() const noexcept { return chunks_.size(); }
 

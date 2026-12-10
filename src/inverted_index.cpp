@@ -189,6 +189,12 @@ std::size_t InvertedIndex::exact_bitmap_memory_bytes() const noexcept {
     return total;
 }
 
+const RoaringBitmap* InvertedIndex::lookup_term(std::string_view term) const {
+    std::string norm = normalize_term(term);
+    auto it = postings_.find(norm);
+    return it == postings_.end() ? nullptr : &it->second;
+}
+
 IndexQueryResult InvertedIndex::query(std::string_view query_str, std::size_t limit) const {
     const auto t0 = std::chrono::steady_clock::now();
 

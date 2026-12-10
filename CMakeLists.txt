@@ -31,6 +31,8 @@ add_library(log_engine_core STATIC
     src/sigma_ids.cpp
     src/tiered_storage.cpp
     src/live_tailer.cpp
+    src/pipe_query.cpp
+    src/chaos_replay.cpp
     src/web_ui.cpp
     src/pipeline.cpp
 )

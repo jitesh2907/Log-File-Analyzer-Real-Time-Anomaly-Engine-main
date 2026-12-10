@@ -14,6 +14,8 @@ High-throughput C++20 observability, compliance, latency, and security analytics
 10. **Log-Derived HDR Latency Histograms** — Bounded-memory High Dynamic Range Histograms per endpoint and time slice ([`hdr_histogram.hpp`](include/log_engine/hdr_histogram.hpp)) computing `p50`, `p95`, `p99`, `p99.9` with zero sorting overhead.
 11. **Behavioral Security & Intrusion Detection (Sigma-Lite Engine)** — Stateful sliding-window entity tracking ([`sigma_ids.hpp`](include/log_engine/sigma_ids.hpp)) detecting **Credential Stuffing**, **Scanner / Recon**, and **Data Exfiltration Spikes**.
 12. **Tiered Storage & Columnar Block Compression (Zstandard)** — Time-partitioned immutable `.zcol` segments ([`tiered_storage.hpp`](include/log_engine/tiered_storage.hpp)) with delta+ZigZag+varint timestamps, dictionary-encoded services/routes, Zstd-compressed columns, and a sparse min/max timestamp index.
+13. **Pipe-Based Query Language (SPL / LogQL-Lite)** — Recursive-descent filter & pipe compiler ([`pipe_query.hpp`](include/log_engine/pipe_query.hpp)) supporting `extract`, `where`, `top N`, `count by`, and HDR `p50`/`p95`/`p99`/`p99.9`/`avg` aggregations over Roaring Bitmap intersections in both CLI (`--pipe`) and Web UI (`/api/pipe`).
+14. **Deterministic Chaos & Log-Replay Benchmark Suite** — High-rate synthetic multi-service replayer ([`chaos_replay.hpp`](include/log_engine/chaos_replay.hpp)) verifying 0 warmup false positives and millisecond detection latency across `memory_leak`, `db_timeout`, `brute_force`, and `silent_drop` chaos scenarios.
 
 ---
 
@@ -43,8 +45,11 @@ cmake --build build -j 8
 # Generate synthetic outage + security + deploy dataset
 ./build/log_analyzer generate outage.log --size-mb 32
 
-# Full analysis with MPMC RingBuffer, SQLite incident snapshots, Zstd tiered segments, and Roaring query
-./build/log_analyzer analyze outage.log --mode mpmc --sqlite incidents.db --tiered-dir ./cold_segments --query "level:ERROR AND service:checkout AND region:ap-south"
+# Full analysis with MPMC RingBuffer, SQLite incident snapshots, Zstd tiered segments, and Pipe/Roaring query
+./build/log_analyzer analyze outage.log --mode mpmc --sqlite incidents.db --tiered-dir ./cold_segments --pipe 'service:checkout level:ERROR | extract "err_code=(?P<code>\w+)" | top 5 code'
+
+# Run Deterministic Chaos & Log-Replay Suite (verifies 0 false positives + ms detection latency)
+./build/log_analyzer chaos --scenario all --rate 250000
 
 # Live rotation-aware tailing with adaptive backpressure
 ./build/log_analyzer tail /var/log/app.log --sqlite incidents.db
