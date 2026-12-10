@@ -1,6 +1,10 @@
 # Log File Analyzer & Real-Time Anomaly Engine
 
-A high-throughput **C++20 observability, security, and anomaly-detection engine** paired with an **interactive Vercel Web UI & Serverless API** for exploring logs, running SPL-style pipe queries, reconstructing distributed traces, and inspecting incident snapshots in your browser.
+[![Live Demo on Vercel](https://img.shields.io/badge/Live%20Demo-Vercel-000000?style=for-the-badge&logo=vercel)](https://logfileanalyzerrealtimeanomalyengin.vercel.app)
+
+> **Live Web UI:** **[https://logfileanalyzerrealtimeanomalyengin.vercel.app](https://logfileanalyzerrealtimeanomalyengin.vercel.app)**
+
+A high-throughput **C++20 observability, security, and anomaly-detection engine** paired with an **interactive Vercel Web UI & Serverless API** for exploring logs, running SPL-style pipe queries, reconstructing distributed traces, and inspecting incident snapshots directly in your browser.
 
 ---
 
@@ -20,7 +24,7 @@ This engine solves those problems in a single, zero-bloat stack:
 | **In-Flight PII & Secret Redaction** | Deterministic Aho-Corasick + DFA/Luhn scanner masks `sk-live-***`, `Bearer ***`, JWTs, passwords, Luhn-valid credit cards, and pseudonymizes emails/IPs **before** indexing or storage. |
 | **Sigma-Lite Behavioral Security IDS** | Sliding-window entity tracking detects **Credential Stuffing**, **Scanner / Recon (`403`/`404` on `/.env`, `/admin`)**, and **Data Exfiltration Spikes**. |
 | **Distributed Trace Reconstruction** | Indexes `trace_id` / `request_id` across microservices to reconstruct chronological timelines and highlight the exact failing/slow hop. |
-| **Compressed Roaring Bitmaps & Pipe Query Language** | Memory-budgeted inverted index supporting boolean + SPL/LogQL-Lite pipe queries (`service:checkout level:ERROR \| extract "err_code=(?P<code>\w+)" \| top 5 code`). |
+| **Compressed Roaring Bitmaps & Pipe Query Language** | Memory-budgeted inverted index supporting boolean + SPL/LogQL-Lite pipe queries (<code>service:checkout level:ERROR &#124; extract "err_code=(?P&lt;code&gt;\w+)" &#124; top 5 code</code>). |
 | **Tail-Based Incident Snapshots + SQLite + Webhooks** | Keeps the trailing 60s of `DEBUG`/`INFO`/`WARN`/`ERROR` logs in a RAM circular buffer and flushes frozen redacted context to SQLite & Slack/Discord JSON webhooks when anomalies fire. |
 | **Tiered Zstd Columnar Storage** | Compresses cold 15-minute segments column-by-column (`delta+varint` timestamps, dictionary-encoded services/routes, Zstd message blobs) with a sparse min/max timestamp index. |
 | **Live `tail -f` Rotation & Backpressure** | Tracks file inodes (`inotify`/`kqueue`/Windows FS events), drains remaining bytes from rotated files before switching, and applies adaptive sampling above RAM watermarks. |
@@ -51,7 +55,9 @@ In-Flight PII & Secret Redactor (Aho-Corasick + Luhn DFA)
 
 ---
 
-## Deploy the Interactive Web UI on Vercel
+## Live Demo & Deploy on Vercel
+
+**Live Deployment:** [https://logfileanalyzerrealtimeanomalyengin.vercel.app](https://logfileanalyzerrealtimeanomalyengin.vercel.app)
 
 This repository includes a ready-to-deploy **Vercel Serverless Web UI** ([`vercel.json`](vercel.json), [`public/index.html`](public/index.html), [`api/index.py`](api/index.py)) using **zero external Python dependencies**.
 
@@ -61,7 +67,7 @@ This repository includes a ready-to-deploy **Vercel Serverless Web UI** ([`verce
 1. Push this repository to GitHub.
 2. Go to [vercel.com/new](https://vercel.com/new) and import the repository.
 3. Keep the default **Framework Preset: Other** (Vercel automatically reads `vercel.json`).
-4. Click **Deploy** — your live dashboard will be available at `https://<your-project>.vercel.app`.
+4. Click **Deploy** — your live dashboard runs at [https://logfileanalyzerrealtimeanomalyengin.vercel.app](https://logfileanalyzerrealtimeanomalyengin.vercel.app).
 
 ### Option 2: Deploy via Vercel CLI
 ```bash
