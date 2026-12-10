@@ -2,6 +2,7 @@
 #include "log_engine/simd_scanner.hpp"
 #include "log_engine/web_ui.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -16,6 +17,7 @@ void print_usage(const char* prog) {
         << log_engine::simd_backend_name() << ")\n\n"
         << "Usage:\n"
         << "  " << prog << " analyze <logfile> [options]\n"
+        << "  " << prog << " tail <logfile> [options]\n"
         << "  " << prog << " serve <logfile> [--port <8080>] [options]\n"
         << "  " << prog << " bench <logfile> [options]\n"
         << "  " << prog << " generate <output_logfile> [--size-mb <N>] [--seed <S>]\n\n"
@@ -27,6 +29,7 @@ void print_usage(const char* prog) {
         << "  --alpha <val>               EWMA alpha (default: 0.25)\n"
         << "  --sim <val>                 Drain similarity threshold (default: 0.5)\n"
         << "  --sqlite <db_path>          Persist Tail-Based Incident Snapshots to SQLite\n"
+        << "  --tiered-dir <dir>          Write Zstd-compressed columnar time segments to <dir>\n"
         << "  --webhook <url>             Slack/Discord webhook URL for incident alerts\n"
         << "  --webhook-live              Actually HTTP POST webhooks via curl\n"
         << "  --query <expr>              Run Roaring Bitmap query (e.g. \"level:ERROR AND service:checkout\")\n"
@@ -120,6 +123,41 @@ void print_report_text(const log_engine::PipelineResult& res,
                   << " baseline=" << a.baseline_mean
                   << " stddev=" << a.baseline_stddev
                   << " z=" << a.z_score << "\n";
+    }
+
+    if (!res.root_cause_reports.empty()) {
+        std::cout << "\n--- Automated Root-Cause Attribution (" << res.root_cause_reports.size() << ") ---\n";
+        for (const auto& rc : res.root_cause_reports) {
+            std::cout << "  [win=" << rc.window_start_ts << ".." << rc.window_end_ts
+                      << " | svc=" << rc.service << "] " << rc.human_summary << "\n";
+        }
+    }
+
+    if (!res.latency_summaries.empty()) {
+        std::cout << "\n--- HDR Latency Histograms (per endpoint) ---\n";
+        for (const auto& h : res.latency_summaries) {
+            std::cout << "  [" << h.service << " " << h.route << " | n=" << h.count << "] "
+                      << "p50=" << h.p50_ms << "ms p95=" << h.p95_ms
+                      << "ms p99=" << h.p99_ms << "ms p99.9=" << h.p999_ms
+                      << "ms max=" << h.max_ms << "ms\n";
+        }
+    }
+
+    if (!res.security_alerts.empty()) {
+        std::cout << "\n--- Sigma-Lite Behavioral Security Alerts (" << res.security_alerts.size() << ") ---\n";
+        for (const auto& sa : res.security_alerts) {
+            std::cout << "  [" << log_engine::security_rule_to_string(sa.rule)
+                      << " | ts=" << sa.timestamp_sec
+                      << " | entity=" << sa.entity << "] " << sa.summary << "\n";
+        }
+    }
+
+    if (res.tiered_store) {
+        std::cout << "\n--- Tiered Zstd Columnar Storage ---\n";
+        std::cout << "  Segments=" << res.tiered_store->segments().size()
+                  << " | Raw=" << bytes_to_mb(res.tiered_store->total_raw_bytes()) << " MB"
+                  << " | Compressed=" << bytes_to_mb(res.tiered_store->total_compressed_bytes()) << " MB"
+                  << " | Ratio=" << res.tiered_store->compression_ratio() << "x\n";
     }
 
     if (!res.incident_snapshots.empty()) {
@@ -272,6 +310,8 @@ int main(int argc, char** argv) {
             cfg.drain.sim_threshold = std::stod(argv[++i]);
         } else if (arg == "--sqlite" && i + 1 < argc) {
             cfg.sqlite_db_path = argv[++i];
+        } else if (arg == "--tiered-dir" && i + 1 < argc) {
+            cfg.tiered_storage_dir = argv[++i];
         } else if (arg == "--webhook" && i + 1 < argc) {
             cfg.webhook_url = argv[++i];
         } else if (arg == "--query" && i + 1 < argc) {
@@ -301,6 +341,13 @@ int main(int argc, char** argv) {
             } else {
                 print_report_text(res, cfg.mode, query_expr, trace_id);
             }
+            return 0;
+        }
+        if (cmd == "tail") {
+            std::atomic<bool> stop{false};
+            log_engine::BackpressureConfig bp;
+            const auto res = log_engine::run_live_tail(path, cfg, bp, stop, 40);
+            print_report_text(res, log_engine::PipelineMode::SingleThread, query_expr, trace_id);
             return 0;
         }
         if (cmd == "serve") {

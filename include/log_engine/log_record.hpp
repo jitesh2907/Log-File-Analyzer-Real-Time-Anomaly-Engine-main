@@ -39,11 +39,19 @@ struct LogRecord {
     Severity severity = Severity::Unknown;
     std::uint16_t http_status = 0;
     double latency_ms = -1.0;
+    std::uint64_t bytes_out = 0;
     std::string_view service = "default";
     std::string_view route = "/";
     std::string_view region;
+    std::string_view host;
+    std::string_view version;
+    std::string_view user_agent;
+    std::string_view source_ip;
+    std::string_view user_id;
+    std::string_view session_token;
     std::string_view trace_id;
     std::string_view span_id;
+    std::string_view deploy_marker;
     std::string_view message;
 
     [[nodiscard]] bool is_error() const noexcept {

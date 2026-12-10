@@ -1,15 +1,20 @@
 #include "log_engine/anomaly_detector.hpp"
 #include "log_engine/blackbox_buffer.hpp"
 #include "log_engine/drain.hpp"
+#include "log_engine/hdr_histogram.hpp"
 #include "log_engine/incident_store.hpp"
 #include "log_engine/inverted_index.hpp"
+#include "log_engine/live_tailer.hpp"
 #include "log_engine/log_record.hpp"
 #include "log_engine/mapped_file.hpp"
 #include "log_engine/pii_redactor.hpp"
 #include "log_engine/pipeline.hpp"
 #include "log_engine/ring_buffer.hpp"
 #include "log_engine/roaring_bitmap.hpp"
+#include "log_engine/root_cause.hpp"
+#include "log_engine/sigma_ids.hpp"
 #include "log_engine/simd_scanner.hpp"
+#include "log_engine/tiered_storage.hpp"
 #include "log_engine/trace_index.hpp"
 #include "log_engine/web_ui.hpp"
 
@@ -488,6 +493,229 @@ void test_blackbox_snapshots_sqlite_and_webhooks() {
     std::cout << "[PASS] test_blackbox_snapshots_sqlite_and_webhooks\n";
 }
 
+void test_hdr_histogram_percentiles() {
+    EndpointLatencyTracker tracker(60);
+    const std::int64_t t0 = 1796688000;
+    // 1000 samples: 950 at 10ms, 40 at 200ms, 9 at 800ms, 1 at 1500ms
+    for (int i = 0; i < 1000; ++i) {
+        double lat = 10.0;
+        if (i >= 999) lat = 1500.0;
+        else if (i >= 990) lat = 800.0;
+        else if (i >= 950) lat = 200.0;
+        tracker.observe(t0 + (i % 60), "checkout", "/pay", lat);
+    }
+
+    auto slice = tracker.query_slice("checkout", "/pay", t0, t0 + 59);
+    REQUIRE(slice.count == 1000);
+    REQUIRE(slice.p50_ms >= 9.5 && slice.p50_ms <= 10.5);
+    REQUIRE(slice.p95_ms >= 9.5 && slice.p95_ms <= 205.0);
+    REQUIRE(slice.p99_ms >= 195.0 && slice.p99_ms <= 810.0);
+    REQUIRE(slice.p999_ms >= 790.0 && slice.p999_ms <= 1520.0);
+    REQUIRE(slice.max_ms >= 1495.0 && slice.max_ms <= 1505.0);
+
+    HdrHistogram h;
+    REQUIRE(h.memory_bytes() < 64 * 1024);
+
+    std::cout << "[PASS] test_hdr_histogram_percentiles (p50=" << slice.p50_ms
+              << "ms, p99=" << slice.p99_ms << "ms, p99.9=" << slice.p999_ms << "ms)\n";
+}
+
+void test_root_cause_attribution() {
+    RootCauseAnalyzer rca(60);
+    const std::int64_t base_ts = 1796688000;
+
+    // Baseline windows: version=v2.4.0 across node-01..node-03
+    for (int m = 0; m < 5; ++m) {
+        for (int i = 0; i < 40; ++i) {
+            std::string line = std::to_string(base_ts + m * 60 + i) +
+                               " INFO service=checkout route=/pay status=200 version=v2.4.0 host=node-0" +
+                               std::to_string((i % 3) + 1) + " region=ap-south ok";
+            rca.observe(parse_log_record(line));
+        }
+    }
+
+    // Deploy marker right before window 5
+    const std::string dep = std::to_string(base_ts + 5 * 60 - 5) +
+                            " INFO service=checkout route=/deploy DEPLOY version=v2.4.1 node=node-04";
+    rca.observe(parse_log_record(dep));
+
+    // Window 5 outage: 95% of errors are version=v2.4.1 on host=node-04
+    for (int i = 0; i < 95; ++i) {
+        const std::string err = std::to_string(base_ts + 5 * 60 + 10) +
+                                " ERROR service=checkout route=/pay status=503 version=v2.4.1 host=node-04 region=ap-south fail";
+        rca.observe(parse_log_record(err));
+    }
+    for (int i = 0; i < 5; ++i) {
+        const std::string err = std::to_string(base_ts + 5 * 60 + 12) +
+                                " ERROR service=checkout route=/pay status=503 version=v2.4.0 host=node-01 region=ap-south fail";
+        rca.observe(parse_log_record(err));
+    }
+
+    AnomalyAlert alert;
+    alert.type = AnomalyType::ErrorSpikeZScore;
+    alert.window_start_ts = base_ts + 5 * 60;
+    alert.window_end_ts = base_ts + 6 * 60;
+    alert.service = "checkout";
+    alert.route = "/pay";
+
+    const RootCauseReport rep = rca.attribute_anomaly(alert);
+    REQUIRE(rep.correlated_deploy.find("DEPLOY version=v2.4.1") != std::string::npos);
+    REQUIRE(!rep.top_contributors.empty());
+    bool saw_v241_or_node04 = false;
+    for (const auto& c : rep.top_contributors) {
+        if ((c.dimension == "version" && c.value == "v2.4.1") ||
+            (c.dimension == "host" && c.value == "node-04")) {
+            REQUIRE(c.error_share >= 0.90);
+            REQUIRE(c.lift > 5.0);
+            saw_v241_or_node04 = true;
+        }
+    }
+    REQUIRE(saw_v241_or_node04);
+    std::cout << "[PASS] test_root_cause_attribution (" << rep.human_summary << ")\n";
+}
+
+void test_sigma_lite_ids_rules() {
+    SigmaLiteEngine ids;
+    const std::int64_t ts = 1796688000;
+
+    // 1. Credential Stuffing: 22 failed logins across 8 distinct usernames from 1 IP in 60s
+    for (int i = 0; i < 22; ++i) {
+        std::string l = std::to_string(ts + i) +
+                        " WARN service=auth route=/api/v1/login status=401 source_ip=198.51.100.10 "
+                        "user_id=u" + std::to_string(i % 8) + " Authentication failed";
+        ids.observe(parse_log_record(l), l);
+    }
+
+    // 2. Scanner / Recon: 12 404/403 hits on sensitive paths from 198.51.100.55
+    const std::vector<std::string> paths = {"/.env", "/admin", "/wp-login.php", "/.git/config"};
+    for (int i = 0; i < 12; ++i) {
+        std::string l = std::to_string(ts + 100 + i) +
+                        " WARN service=gateway route=" + paths[i % paths.size()] +
+                        " status=404 source_ip=198.51.100.55 not found";
+        ids.observe(parse_log_record(l), l);
+    }
+
+    // 3. Data Exfiltration Spike: normal sessions ~40 KB, attacker session 15 MB in 60s
+    for (int i = 0; i < 10; ++i) {
+        std::string l = std::to_string(ts + 200 + i) +
+                        " INFO service=api route=/export status=200 session=sess-ok-" +
+                        std::to_string(i) + " bytes_out=40000 ok";
+        ids.observe(parse_log_record(l), l);
+    }
+    std::string exfil = std::to_string(ts + 220) +
+                        " INFO service=api route=/export status=200 session=sess-evil-99 bytes_out=15000000 dump";
+    ids.observe(parse_log_record(exfil), exfil);
+
+    bool saw_cred = false, saw_recon = false, saw_exfil = false;
+    for (const auto& a : ids.alerts()) {
+        if (a.rule == SecurityRuleKind::CredentialStuffing) saw_cred = true;
+        if (a.rule == SecurityRuleKind::ScannerRecon) saw_recon = true;
+        if (a.rule == SecurityRuleKind::DataExfiltrationSpike) saw_exfil = true;
+    }
+    REQUIRE(saw_cred);
+    REQUIRE(saw_recon);
+    REQUIRE(saw_exfil);
+    std::cout << "[PASS] test_sigma_lite_ids_rules (alerts=" << ids.alerts().size() << ")\n";
+}
+
+void test_tiered_zstd_columnar_storage() {
+    const auto dir = std::filesystem::temp_directory_path() / "log_engine_zcol_test";
+    std::filesystem::remove_all(dir);
+
+    TieredStorageConfig cfg;
+    cfg.storage_dir = dir.string();
+    cfg.segment_seconds = 900;  // 15 minutes
+    TieredColumnarStore store(cfg);
+
+    const std::int64_t b0 = 1796688000 - (1796688000 % 900);
+    // Write 3 distinct 15-minute buckets (500 lines each)
+    for (int b = 0; b < 3; ++b) {
+        for (int i = 0; i < 500; ++i) {
+            std::string line = std::to_string(b0 + b * 900 + (i % 800)) +
+                               " INFO service=" + (b == 1 ? "payments" : "search") +
+                               " route=/api/v1/op status=200 Processed item " + std::to_string(i);
+            store.append(parse_log_record(line), line);
+        }
+    }
+    store.flush();
+
+    REQUIRE(store.segments().size() == 3);
+    REQUIRE(store.compression_ratio() > 3.0);
+
+    // Sparse min/max timestamp query targeting ONLY bucket 1
+    auto qr = store.query_range(b0 + 900, b0 + 1799, "payments", 1000);
+    REQUIRE(qr.total_segments == 3);
+    REQUIRE(qr.segments_scanned == 1);
+    REQUIRE(qr.segments_skipped == 2);
+    REQUIRE(qr.rows.size() == 500);
+    REQUIRE(qr.rows[0].service == "payments");
+
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] test_tiered_zstd_columnar_storage (ratio=" << store.compression_ratio() << "x)\n";
+}
+
+void test_live_tail_rotation_and_backpressure() {
+    const auto dir = std::filesystem::temp_directory_path() / "log_engine_tail_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto active_path = dir / "app.log";
+    const auto rotated_path = dir / "app.log.1";
+
+    {
+        std::ofstream ofs(active_path, std::ios::binary);
+        ofs << "2026-12-08T08:00:01Z INFO service=web route=/ok status=200 line-1-old-inode\n";
+    }
+
+    BackpressureConfig bp;
+    bp.soft_watermark_bytes = 1024;
+    bp.hard_watermark_bytes = 4096;
+    bp.sample_rate_at_soft = 4;
+
+    LiveTailer tailer(active_path.string(), bp);
+    std::vector<std::string> seen;
+    auto cb = [&](std::string_view line) { seen.emplace_back(line); };
+
+    REQUIRE(tailer.poll_once(cb, 0) == 1);
+    REQUIRE(seen.back().find("line-1-old-inode") != std::string::npos);
+
+    // Append final unread line to active file, then rotate active -> app.log.1 and create new app.log
+    {
+        std::ofstream ofs(active_path, std::ios::binary | std::ios::app);
+        ofs << "2026-12-08T08:00:02Z ERROR service=web route=/err status=500 line-2-rotated-tail\n";
+    }
+    std::filesystem::rename(active_path, rotated_path);
+    {
+        std::ofstream ofs(active_path, std::ios::binary);
+        ofs << "2026-12-08T08:00:03Z INFO service=web route=/ok status=200 line-3-new-inode\n";
+    }
+
+    const std::size_t drained = tailer.poll_once(cb, 0);
+    REQUIRE(drained == 2);
+    REQUIRE(tailer.stats().rotations_handled == 1);
+    REQUIRE(tailer.stats().bytes_drained_from_rotated_inode > 0);
+    REQUIRE(seen.size() == 3);
+    REQUIRE(seen[1].find("line-2-rotated-tail") != std::string::npos);
+    REQUIRE(seen[2].find("line-3-new-inode") != std::string::npos);
+
+    // Verify backpressure drops routine INFO at hard watermark while admitting critical ERRORs
+    BackpressureController bp_ctrl(bp);
+    TailerStats st;
+    const LogRecord info_rec = parse_log_record("2026-12-08T08:00:04Z INFO service=web route=/ok status=200 hi");
+    const LogRecord err_rec = parse_log_record("2026-12-08T08:00:04Z ERROR service=web route=/err status=500 boom");
+    int info_admitted = 0;
+    int err_admitted = 0;
+    for (int i = 0; i < 20; ++i) {
+        if (bp_ctrl.should_admit(8192, info_rec, st)) ++info_admitted;
+        if (bp_ctrl.should_admit(8192, err_rec, st)) ++err_admitted;
+    }
+    REQUIRE(info_admitted == 0);
+    REQUIRE(err_admitted > 0);
+    REQUIRE(st.lines_backpressure_dropped > 0);
+
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] test_live_tail_rotation_and_backpressure\n";
+}
+
 }  // namespace
 
 int main() {
@@ -500,6 +728,11 @@ int main() {
     test_roaring_bitmaps_and_inverted_index();
     test_trace_correlation_and_reconstruction();
     test_blackbox_snapshots_sqlite_and_webhooks();
+    test_hdr_histogram_percentiles();
+    test_root_cause_attribution();
+    test_sigma_lite_ids_rules();
+    test_tiered_zstd_columnar_storage();
+    test_live_tail_rotation_and_backpressure();
     std::cout << "\nAll LogEngine tests PASSED.\n";
     return 0;
 }

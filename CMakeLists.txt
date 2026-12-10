@@ -12,6 +12,8 @@ endif()
 option(ENABLE_NATIVE_SIMD "Enable -march=native or AVX2 on x86_64" ON)
 
 find_package(SQLite3 REQUIRED)
+find_path(ZSTD_INCLUDE_DIR zstd.h HINTS "C:/msys64/ucrt64/include" REQUIRED)
+find_library(ZSTD_LIBRARY NAMES zstd libzstd HINTS "C:/msys64/ucrt64/lib" REQUIRED)
 
 add_library(log_engine_core STATIC
     src/mapped_file.cpp
@@ -24,6 +26,11 @@ add_library(log_engine_core STATIC
     src/trace_index.cpp
     src/blackbox_buffer.cpp
     src/incident_store.cpp
+    src/hdr_histogram.cpp
+    src/root_cause.cpp
+    src/sigma_ids.cpp
+    src/tiered_storage.cpp
+    src/live_tailer.cpp
     src/web_ui.cpp
     src/pipeline.cpp
 )
@@ -31,6 +38,7 @@ add_library(log_engine_core STATIC
 target_include_directories(log_engine_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${ZSTD_INCLUDE_DIR}
 )
 
 if(MSVC)
@@ -49,10 +57,10 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(log_engine_core PUBLIC SQLite3::SQLite3 psapi ws2_32)
+    target_link_libraries(log_engine_core PUBLIC SQLite3::SQLite3 ${ZSTD_LIBRARY} psapi ws2_32)
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(log_engine_core PUBLIC SQLite3::SQLite3 Threads::Threads)
+    target_link_libraries(log_engine_core PUBLIC SQLite3::SQLite3 ${ZSTD_LIBRARY} Threads::Threads)
 endif()
 
 add_executable(log_analyzer src/main.cpp)

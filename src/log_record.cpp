@@ -76,12 +76,25 @@ namespace {
     return true;
 }
 
+[[nodiscard]] inline bool parse_uint64_sv(std::string_view sv, std::uint64_t& out) noexcept {
+    if (sv.empty()) return false;
+    std::uint64_t val = 0;
+    for (char c : sv) {
+        if (!is_digit(c)) return false;
+        val = val * 10 + static_cast<std::uint64_t>(c - '0');
+    }
+    out = val;
+    return true;
+}
+
 [[nodiscard]] inline bool parse_double_ms(std::string_view sv, double& out_ms) noexcept {
     if (sv.empty()) return false;
+    bool is_sec = false;
     if (sv.size() >= 2 && sv.ends_with("ms")) {
         sv.remove_suffix(2);
     } else if (sv.size() >= 1 && sv.back() == 's') {
         sv.remove_suffix(1);
+        is_sec = true;
     }
     if (sv.empty()) return false;
     double val = 0.0;
@@ -105,7 +118,7 @@ namespace {
         }
     }
     if (!saw_digit) return false;
-    out_ms = val + frac;
+    out_ms = (val + frac) * (is_sec ? 1000.0 : 1.0);
     return true;
 }
 
@@ -277,13 +290,66 @@ LogRecord parse_log_record(std::string_view line) noexcept {
             if (!val.empty()) rec.span_id = val;
             continue;
         }
-        if (t.starts_with("latency_ms=") || t.starts_with("duration_ms=") || t.starts_with("latency=")) {
+        if (t.starts_with("latency_ms=") || t.starts_with("duration_ms=") ||
+            t.starts_with("latency=") || t.starts_with("duration=") || t.starts_with("dur=")) {
             const std::size_t eq = t.find('=');
             double ms = 0.0;
             if (parse_double_ms(t.substr(eq + 1), ms)) {
                 rec.latency_ms = ms;
             }
             continue;
+        }
+        if (t.starts_with("host=") || t.starts_with("node=")) {
+            const std::size_t eq = t.find('=');
+            std::string_view val = t.substr(eq + 1);
+            if (!val.empty()) rec.host = val;
+            continue;
+        }
+        if (t.starts_with("version=") || t.starts_with("ver=")) {
+            const std::size_t eq = t.find('=');
+            std::string_view val = t.substr(eq + 1);
+            if (!val.empty()) rec.version = val;
+            continue;
+        }
+        if (t.starts_with("user_agent=") || t.starts_with("ua=")) {
+            const std::size_t eq = t.find('=');
+            std::string_view val = t.substr(eq + 1);
+            if (!val.empty()) rec.user_agent = val;
+            continue;
+        }
+        if (t.starts_with("source_ip=") || t.starts_with("client_ip=") || t.starts_with("src_ip=")) {
+            const std::size_t eq = t.find('=');
+            std::string_view val = t.substr(eq + 1);
+            if (!val.empty()) rec.source_ip = val;
+            continue;
+        }
+        if (t.starts_with("user=") || t.starts_with("user_id=") || t.starts_with("username=")) {
+            const std::size_t eq = t.find('=');
+            std::string_view val = t.substr(eq + 1);
+            if (!val.empty()) rec.user_id = val;
+            continue;
+        }
+        if (t.starts_with("session=") || t.starts_with("session_id=") || t.starts_with("session_token=")) {
+            const std::size_t eq = t.find('=');
+            std::string_view val = t.substr(eq + 1);
+            if (!val.empty()) rec.session_token = val;
+            continue;
+        }
+        if (t.starts_with("bytes_out=") || t.starts_with("response_bytes=") || t.starts_with("resp_bytes=")) {
+            const std::size_t eq = t.find('=');
+            std::uint64_t b = 0;
+            if (parse_uint64_sv(t.substr(eq + 1), b)) {
+                rec.bytes_out = b;
+            }
+            continue;
+        }
+        if (t == "DEPLOY" || t == "FEATURE_FLAG_ON" || t == "FEATURE_FLAG_OFF" || t == "CONFIG_CHANGE") {
+            while (!before_tok.empty() && (before_tok.front() == ' ' || before_tok.front() == '\t')) {
+                before_tok.remove_prefix(1);
+            }
+            rec.deploy_marker = before_tok;
+            rec.message = before_tok;
+            return rec;
         }
 
         // First non-metadata token starts the message body

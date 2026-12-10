@@ -143,6 +143,13 @@ const char* kHtmlDashboard = R"HTML(<!DOCTYPE html>
   </div>
 
   <div class="panel">
+    <h2>Root-Cause Attribution, HDR Latency Histograms &amp; Sigma-Lite Security Alerts</h2>
+    <div id="rca"></div>
+    <div id="latency" style="margin-top:10px;"></div>
+    <div id="security" style="margin-top:10px;"></div>
+  </div>
+
+  <div class="panel">
     <h2>Incident Blackbox Snapshots (60s Pre-Crash Context + Alerts)</h2>
     <div id="incidents"></div>
   </div>
@@ -162,6 +169,21 @@ async function loadSummary() {
     <div class="card"><div>PII Redacted Lines</div><div class="metric">${d.redaction.lines_modified}</div></div>
     <div class="card"><div>Roaring Index RAM</div><div class="metric">${(d.index_memory_bytes/1024).toFixed(1)} KB (${d.index_terms} terms)</div></div>
   `;
+
+  document.getElementById('rca').innerHTML = (d.root_cause_reports || []).slice(0, 4).map(r =>
+    `<div class="card" style="margin-bottom:6px;"><span class="badge warn">ROOT CAUSE</span> <strong>${r.service}</strong>: ${r.human_summary}</div>`
+  ).join('') || '<em>No root-cause attributions triggered.</em>';
+
+  let lHtml = '<table><tr><th>Endpoint</th><th>Count</th><th>p50</th><th>p95</th><th>p99</th><th>p99.9</th><th>Max</th></tr>';
+  for (const h of (d.latency_summaries || [])) {
+    lHtml += `<tr><td>${h.service} ${h.route}</td><td>${h.count}</td><td>${h.p50_ms.toFixed(1)}ms</td><td>${h.p95_ms.toFixed(1)}ms</td><td>${h.p99_ms.toFixed(1)}ms</td><td>${h.p999_ms.toFixed(1)}ms</td><td>${h.max_ms.toFixed(1)}ms</td></tr>`;
+  }
+  lHtml += '</table>';
+  document.getElementById('latency').innerHTML = (d.latency_summaries && d.latency_summaries.length) ? lHtml : '';
+
+  document.getElementById('security').innerHTML = (d.security_alerts || []).map(s =>
+    `<div class="card" style="margin-top:6px;"><span class="badge err">${s.rule}</span> <strong>${s.entity}</strong>: ${s.summary}</div>`
+  ).join('');
 
   let incHtml = '';
   for (const s of d.incident_snapshots) {
@@ -286,6 +308,51 @@ std::string WebUiServer::handle_http_request(const std::string& raw_request) con
                 if (i > 0) os << ',';
                 json_escape(os, tids[i]);
             }
+        }
+        os << "]";
+
+        os << ",\"root_cause_reports\":[";
+        for (std::size_t i = 0; i < result_.root_cause_reports.size(); ++i) {
+            if (i > 0) os << ',';
+            const auto& r = result_.root_cause_reports[i];
+            os << "{\"service\":";
+            json_escape(os, r.service);
+            os << ",\"human_summary\":";
+            json_escape(os, r.human_summary);
+            os << ",\"correlated_deploy\":";
+            json_escape(os, r.correlated_deploy);
+            os << "}";
+        }
+        os << "]";
+
+        os << ",\"latency_summaries\":[";
+        for (std::size_t i = 0; i < result_.latency_summaries.size(); ++i) {
+            if (i > 0) os << ',';
+            const auto& h = result_.latency_summaries[i];
+            os << "{\"service\":";
+            json_escape(os, h.service);
+            os << ",\"route\":";
+            json_escape(os, h.route);
+            os << ",\"count\":" << h.count
+               << ",\"p50_ms\":" << h.p50_ms
+               << ",\"p95_ms\":" << h.p95_ms
+               << ",\"p99_ms\":" << h.p99_ms
+               << ",\"p999_ms\":" << h.p999_ms
+               << ",\"max_ms\":" << h.max_ms << "}";
+        }
+        os << "]";
+
+        os << ",\"security_alerts\":[";
+        for (std::size_t i = 0; i < result_.security_alerts.size(); ++i) {
+            if (i > 0) os << ',';
+            const auto& s = result_.security_alerts[i];
+            os << "{\"rule\":";
+            json_escape(os, security_rule_to_string(s.rule));
+            os << ",\"entity\":";
+            json_escape(os, s.entity);
+            os << ",\"summary\":";
+            json_escape(os, s.summary);
+            os << "}";
         }
         os << "]";
 

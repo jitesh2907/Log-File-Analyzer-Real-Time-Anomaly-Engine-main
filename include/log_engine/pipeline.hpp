@@ -3,11 +3,17 @@
 #include "log_engine/anomaly_detector.hpp"
 #include "log_engine/blackbox_buffer.hpp"
 #include "log_engine/drain.hpp"
+#include "log_engine/hdr_histogram.hpp"
 #include "log_engine/incident_store.hpp"
 #include "log_engine/inverted_index.hpp"
+#include "log_engine/live_tailer.hpp"
 #include "log_engine/pii_redactor.hpp"
+#include "log_engine/root_cause.hpp"
+#include "log_engine/sigma_ids.hpp"
+#include "log_engine/tiered_storage.hpp"
 #include "log_engine/trace_index.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -40,6 +46,14 @@ struct PipelineConfig {
     bool enable_blackbox_snapshots = true;
     BlackboxConfig blackbox{};
 
+    bool enable_hdr_histograms = true;
+    bool enable_root_cause = true;
+    bool enable_sigma_ids = true;
+    SigmaLiteConfig sigma{};
+
+    std::string tiered_storage_dir;
+    TieredStorageConfig tiered_storage{};
+
     std::string sqlite_db_path;
     std::string webhook_url;
     bool webhook_live_post = false;
@@ -64,6 +78,13 @@ struct PipelineResult {
     std::shared_ptr<TraceIndex> trace_index;
     std::vector<IncidentSnapshot> incident_snapshots;
     std::vector<WebhookRecord> webhook_history;
+
+    std::shared_ptr<EndpointLatencyTracker> latency_tracker;
+    std::vector<EndpointLatencySummary> latency_summaries;
+    std::vector<RootCauseReport> root_cause_reports;
+    std::vector<SecurityAlert> security_alerts;
+    std::shared_ptr<TieredColumnarStore> tiered_store;
+    TailerStats tailer_stats;
 };
 
 struct BenchmarkComparison {
@@ -91,6 +112,15 @@ struct BenchmarkComparison {
  */
 [[nodiscard]] PipelineResult run_pipeline(const std::string& file_path,
                                           const PipelineConfig& config = {});
+
+/**
+ * @brief Run live rotation-aware `tail -f` ingestion with backpressure on `file_path`.
+ */
+[[nodiscard]] PipelineResult run_live_tail(const std::string& file_path,
+                                           const PipelineConfig& config,
+                                           const BackpressureConfig& bp_config,
+                                           const std::atomic<bool>& stop_flag,
+                                           std::size_t max_idle_polls = 0);
 
 /**
  * @brief Benchmark zero-copy mmap+SIMD+RingBuffer vs standard std::ifstream getline.
